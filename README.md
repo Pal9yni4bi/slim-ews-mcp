@@ -9,9 +9,11 @@ Designed for on-prem Exchange servers where IMAP is closed but
 `https://…/EWS/Exchange.asmx` is reachable. Works with any EWS-enabled server;
 every connection detail is driven by configuration, nothing is hardcoded.
 
-**Scope:** mail only — list, read, reply, forward, move, soft-delete,
-mark read/unread. No calendars, no contacts, no tasks. Safety and token
-economy are prioritized over feature completeness.
+**Scope:** mail — list, read, reply, forward, move, soft-delete,
+mark read/unread — plus read-only lookups in the organization's address
+book (find people and groups, list group members). No calendars, no personal
+contacts, no tasks. Safety and token economy are prioritized over feature
+completeness.
 
 ## Safety model
 
@@ -52,10 +54,31 @@ economy are prioritized over feature completeness.
 | `delete_message(message_id, confirm)` | Soft delete to Deleted Items (two-step confirm) |
 | `mark_read(message_id, read)` | Mark read/unread |
 | `list_folders()` | Mail folder tree with ids and unread/total counts |
+| `find_recipients(query, limit)` | Search the Global Address List for people and distribution groups; title, department, company and office where known |
+| `expand_group(group, recursive, details, limit)` | Members of a distribution group, nested groups expanded by default; `details=true` adds title/department per person |
 
 Folders are addressed by language-independent alias (`inbox`, `sent`,
 `drafts`, `trash`, `junk`, `outbox`), by display-name path
 (`Inbox/Projects/2026`), or by folder id from `list_folders`.
+
+### Address book
+
+`find_recipients` uses Exchange ambiguous name resolution: the query matches
+the **start** of a display name, first name, last name, alias or email
+address. `Sales` finds "Sales Managers", but `Managers` does not — a word
+from the middle of a name is not searched. The server returns at most 100
+candidates per query.
+
+`expand_group` takes the group's email address (best taken from
+`find_recipients`) or its display name. An exact name match wins; a name
+that matches several groups returns `"status": "ambiguous"` with the
+candidates instead of a guess. With `recursive=true` (the default) nested
+groups are expanded too: every person is listed once, `via` names the nested
+group a person came from, and `nested_groups` lists the groups that were
+walked. `details=true` costs one directory lookup per member, so it is
+skipped for lists over 50 members. Only directory groups (`PublicDL`) can be
+expanded — personal contact groups from the mailbox owner's Contacts are
+out of scope.
 
 ## Requirements
 
@@ -110,9 +133,9 @@ mail on the wire.
 
 | Mode | Tools registered | Reply / forward with `confirm=true` |
 |---|---|---|
-| `full` (default) | all 8 | sends the message |
-| `draft` | all 8 | saves to Drafts; **nothing is ever sent** |
-| `read` | `list_messages`, `get_message`, `list_folders` | tool not registered |
+| `full` (default) | all 10 | sends the message |
+| `draft` | all 10 | saves to Drafts; **nothing is ever sent** |
+| `read` | `list_messages`, `get_message`, `list_folders`, `find_recipients`, `expand_group` | tool not registered |
 
 In `draft` mode the send call is replaced by `save()` into the Drafts folder,
 and the tool descriptions tell the model to report a saved draft rather than a
@@ -286,8 +309,8 @@ claude mcp add ews-mail -- /path/to/slim-ews-mcp/.venv/bin/python /path/to/slim-
 src/
   main.py         entry point (stdio MCP server)
   config.py       env/.env loading and validation
-  ews_client.py   exchangelib Account, folder resolution, error mapping
-  tools.py        the 8 MCP tools + confirmation invariant
+  ews_client.py   exchangelib Account, folder resolution, address book, error mapping
+  tools.py        the 10 MCP tools + confirmation invariant
   html_to_md.py   HTML→Markdown conversion, quoted-history trimming
 ```
 

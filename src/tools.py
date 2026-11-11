@@ -30,9 +30,11 @@ from exchangelib.errors import EWSError
 from config import load_config
 from ews_client import (
     EwsToolError,
+    expand_distribution_list,
     friendly_ews_error,
     get_account,
     get_message_by_id,
+    resolve_directory_names,
     resolve_folder,
     walk_mail_folders,
 )
@@ -64,6 +66,16 @@ DRAFT_MODE_NOTE = (
 
 _LIST_FIELDS = ("id", "datetime_received", "sender", "subject", "is_read",
                 "has_attachments", "text_body")
+
+# Address book. ResolveNames never returns more than 100 candidates.
+RESOLVE_NAMES_CAP = 100
+GROUP_TYPE = "PublicDL"         # directory distribution group, expandable by address
+MAX_GROUP_DEPTH = 10            # nesting guard for recursive expansion
+GROUP_MEMBERS_DEFAULT = 200
+GROUP_MEMBERS_CAP = 2000
+GROUP_DETAILS_LIMIT = 50        # details cost one directory lookup per member
+_CONTACT_DETAILS = (("title", "job_title"), ("department", "department"),
+                    ("company", "company_name"), ("office", "office"))
 
 
 def _sending_disabled() -> bool:
@@ -214,6 +226,86 @@ def _message_brief(item) -> dict:
         "from": _mailbox_str(item.sender or item.author),
         "date": _format_dt(item.datetime_received),
     }
+
+
+def _directory_entry(mailbox, contact=None) -> dict:
+    """Address-book row: name, email, type, plus contact details when known."""
+    name = (mailbox.name or "").strip() or (getattr(contact, "display_name", None) or "")
+    entry = {
+        "name": name,
+        "email": mailbox.email_address or "",
+        "type": mailbox.mailbox_type or "Unknown",
+    }
+    if contact is not None:
+        for key, attr in _CONTACT_DETAILS:
+            value = getattr(contact, attr, None)
+            if value:
+                entry[key] = value
+    return entry
+
+
+def _collect_group_members(address: str, name: str, recursive: bool):
+    """Walk a group and, if recursive, its nested groups - each one once.
+
+    Returns (members, nested_groups, cut_short): people deduplicated by
+    address, the nested groups that were expanded, and the names of groups
+    whose member list the server truncated. Direct members are taken before
+    descending, so a person who is both a direct and a nested member counts
+    as direct.
+    """
+    members: list[dict] = []
+    nested: list[dict] = []
+    cut_short: list[str] = []
+    seen_people: set[str] = set()
+    seen_groups = {address.lower()}
+
+    def walk(addr: str, label: str, depth: int) -> None:
+        mailboxes, complete = expand_distribution_list(addr)
+        if not complete:
+            cut_short.append(label)
+        subgroups = []
+        for mailbox in mailboxes:
+            entry = _directory_entry(mailbox)
+            email = entry["email"].lower()
+            if (recursive and entry["type"] == GROUP_TYPE and email
+                    and depth < MAX_GROUP_DEPTH):
+                if email not in seen_groups:
+                    seen_groups.add(email)
+                    subgroups.append(entry)
+                continue
+            key = email or f"name:{entry['name'].lower()}"
+            if key in seen_people:
+                continue
+            seen_people.add(key)
+            if depth > 1:
+                entry["via"] = label
+            members.append(entry)
+        for sub in subgroups:
+            sub_label = sub["name"] or sub["email"]
+            nested.append({"name": sub["name"], "email": sub["email"], "parent": label})
+            walk(sub["email"], sub_label, depth + 1)
+
+    walk(address, name, 1)
+    return members, nested, cut_short
+
+
+def _add_contact_details(members: list[dict]) -> None:
+    """Fill title/department/company/office for people and mail contacts,
+    one lookup each."""
+    for entry in members:
+        if entry["type"] == GROUP_TYPE or not entry["email"]:
+            continue
+        found = resolve_directory_names(entry["email"])
+        match = next((c for mb, c in found
+                      if (mb.email_address or "").lower() == entry["email"].lower()), None)
+        if match is None and len(found) == 1:  # queried a secondary address
+            match = found[0][1]
+        if match is None:
+            continue
+        for key, attr in _CONTACT_DETAILS:
+            value = getattr(match, attr, None)
+            if value:
+                entry[key] = value
 
 
 # --- tools ---------------------------------------------------------------
@@ -556,7 +648,138 @@ def list_folders() -> dict:
     return {"folders": roots}
 
 
-READ_TOOLS = (list_messages, get_message, list_folders)
+@_tool_guard
+def find_recipients(query: str, limit: int = 25) -> dict:
+    """Search the organization's address book (Global Address List) for
+    people and distribution groups.
+
+    Uses Exchange ambiguous name resolution: the query matches the START of
+    a display name, first name, last name, alias or email address. "Sales"
+    finds "Sales Managers", but "Managers" does not - a word from the middle
+    of a name is not searched. The server returns at most 100 candidates.
+
+    Each entry has name, email and type ("Mailbox" = a person, "PublicDL" =
+    a distribution group) plus, where the directory has them, title,
+    department, company and office. Pass a group's email to expand_group to
+    list its members.
+
+    Args:
+        query: Start of a name, surname, alias or email address.
+        limit: Maximum number of entries to return (at most 100).
+    """
+    spec = (query or "").strip()
+    if not spec:
+        raise ToolError("Query is empty.")
+    limit = max(1, min(limit, RESOLVE_NAMES_CAP))
+    entries = [_directory_entry(mb, c) for mb, c in resolve_directory_names(spec)]
+
+    result = {"query": spec, "count": min(len(entries), limit), "entries": entries[:limit]}
+    notes = []
+    if len(entries) > limit:
+        notes.append(f"{len(entries)} matches, only the first {limit} are listed - "
+                     "raise limit or narrow the query.")
+    if len(entries) >= RESOLVE_NAMES_CAP:
+        notes.append("The server returns at most 100 candidates, so there may be "
+                     "more matches - narrow the query.")
+    if notes:
+        result["notes"] = notes
+    logger.info("find_recipients returned=%d", result["count"])
+    return result
+
+
+@_tool_guard
+def expand_group(group: str, recursive: bool = True, details: bool = False,
+                 limit: int = GROUP_MEMBERS_DEFAULT) -> dict:
+    """List the members of a distribution group from the address book.
+
+    `group` is the group's email address (preferred - take it from
+    find_recipients) or its display name. A name must point to a single
+    group: an exact name match wins, otherwise the name is matched from its
+    start like in find_recipients. When several groups match, the tool
+    returns status "ambiguous" with the candidates instead of guessing.
+
+    With recursive=true (default) nested groups are expanded as well:
+    `members` lists every person once, `via` names the nested group a person
+    came from (absent for direct members), and `nested_groups` lists the
+    groups that were expanded. With recursive=false nested groups appear in
+    `members` with type "PublicDL".
+
+    Args:
+        group: Group email address or display name.
+        recursive: Expand nested groups too.
+        details: Add title, department, company and office for each person.
+            Costs one directory lookup per member; skipped when more than
+            50 members are listed.
+        limit: Maximum number of members to list (default 200, at most 2000).
+    """
+    spec = (group or "").strip()
+    if not spec:
+        raise ToolError("Group is not specified.")
+    candidates = [_directory_entry(mb, c) for mb, c in resolve_directory_names(spec)]
+
+    if "@" in spec:
+        target = next((e for e in candidates if e["email"].lower() == spec.lower()), None)
+        if target is not None and target["type"] != GROUP_TYPE:
+            raise ToolError(f"{spec} is not a distribution group (type {target['type']}).")
+        if target is None:  # not in the address list - let ExpandDL decide
+            target = {"name": spec, "email": spec}
+    else:
+        groups = [e for e in candidates if e["type"] == GROUP_TYPE and e["email"]]
+        exact = [e for e in groups if e["name"].casefold() == spec.casefold()]
+        if len(exact) == 1:
+            groups = exact
+        if not groups:
+            raise ToolError(
+                f"No distribution group matches {spec!r}. Names are matched from "
+                "their start; look the group up with find_recipients and pass "
+                "its email address."
+            )
+        if len(groups) > 1:
+            return {
+                "status": "ambiguous",
+                "group": spec,
+                "candidates": [{"name": g["name"], "email": g["email"]} for g in groups],
+                "note": ("Several groups match. Ask the user which one is meant, "
+                         "then call expand_group again with its email address."),
+            }
+        target = groups[0]
+
+    limit = max(1, min(limit, GROUP_MEMBERS_CAP))
+    members, nested, cut_short = _collect_group_members(
+        target["email"], target["name"] or target["email"], recursive)
+    total = len(members)
+    members = members[:limit]
+
+    notes = []
+    if total > limit:
+        notes.append(f"Only the first {limit} of {total} members are listed - raise limit to see more.")
+    if cut_short:
+        notes.append("The server returned an incomplete member list for: "
+                     + ", ".join(cut_short) + ".")
+    if details:
+        if len(members) > GROUP_DETAILS_LIMIT:
+            notes.append(f"details skipped: {len(members)} members listed, the limit "
+                         f"for details is {GROUP_DETAILS_LIMIT}.")
+        else:
+            _add_contact_details(members)
+
+    result = {
+        "status": "ok",
+        "group": {"name": target["name"], "email": target["email"]},
+        "total": total,
+        "returned": len(members),
+        "members": members,
+    }
+    if recursive:
+        result["nested_groups"] = nested
+    if notes:
+        result["notes"] = notes
+    logger.info("expand_group members=%d nested=%d recursive=%s details=%s",
+                total, len(nested), recursive, details)
+    return result
+
+
+READ_TOOLS = (list_messages, get_message, list_folders, find_recipients, expand_group)
 WRITE_TOOLS = (mark_read, move_message, delete_message)
 SEND_TOOLS = (reply_email, forward_email)
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS + SEND_TOOLS

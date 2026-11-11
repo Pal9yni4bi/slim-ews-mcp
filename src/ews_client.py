@@ -2,7 +2,8 @@
 
 Responsibilities: build the Account from config (explicit endpoint, no
 autodiscover unless requested), resolve folder specs to folder objects,
-fetch messages by id, and translate EWS/network errors into short
+fetch messages by id, look up the address book (name resolution and
+distribution group expansion), and translate EWS/network errors into short
 human-readable messages instead of tracebacks.
 """
 
@@ -29,6 +30,7 @@ from exchangelib.errors import (
     ErrorFolderNotFound,
     ErrorInvalidIdMalformed,
     ErrorItemNotFound,
+    ErrorNameResolutionNoResults,
     ErrorNonExistentMailbox,
     EWSError,
     RateLimitError,
@@ -36,7 +38,9 @@ from exchangelib.errors import (
     UnauthorizedError,
 )
 from exchangelib.folders import Folder
+from exchangelib.properties import DLMailbox
 from exchangelib.protocol import BaseProtocol, NoVerifyHTTPAdapter
+from exchangelib.services import ExpandDL
 
 from config import Config, load_config
 
@@ -240,6 +244,67 @@ def walk_mail_folders(account: Account):
         folder_class = folder.folder_class or ""
         if not folder_class or folder_class.startswith("IPF.Note"):
             yield folder
+
+
+def get_protocol():
+    """Return the account's protocol with the server version already known.
+
+    Directory services (ResolveNames, ExpandDL) are called on the protocol
+    directly, and nothing on that path detects the server version - without
+    this, exchangelib fails on the first request with an AttributeError.
+    """
+    protocol = get_account().protocol
+    protocol.version  # noqa: B018 - the property runs version detection
+    return protocol
+
+
+def resolve_directory_names(query: str) -> list[tuple]:
+    """Ambiguous name resolution against the Global Address List.
+
+    Returns (Mailbox, Contact | None) tuples; the Contact carries job title,
+    department and the like when the directory has them. An empty list means
+    nothing matched. The server returns at most 100 candidates.
+    """
+    results = get_protocol().resolve_names(
+        [query], return_full_contact_data=True, search_scope="ActiveDirectory",
+    )
+    entries = []
+    for result in results:
+        if isinstance(result, ErrorNameResolutionNoResults):
+            continue
+        if isinstance(result, Exception):
+            raise result
+        if result[0] is not None:
+            entries.append(result)
+    return entries
+
+
+class _ExpandDL(ExpandDL):
+    """ExpandDL that remembers whether the server returned the whole list."""
+
+    complete = True
+
+    def _get_element_container(self, message, name=None):
+        container = super()._get_element_container(message=message, name=name)
+        if not isinstance(container, Exception):
+            flag = (container.get("IncludesLastItemInRange") or "true").lower()
+            self.complete = flag != "false"
+        return container
+
+
+def expand_distribution_list(address: str) -> tuple[list, bool]:
+    """Direct members of a directory distribution group, by SMTP address.
+
+    Returns (members, complete); complete is False when the server cut the
+    list short. The group goes out as a DLMailbox holding the bare address:
+    Exchange 2013 answers ErrorInternalServerError when given the Mailbox
+    object from ResolveNames (with name and routing type filled in) instead.
+    """
+    service = _ExpandDL(protocol=get_protocol())
+    group = DLMailbox(email_address=address, mailbox_type="PublicDL")
+    members = [m for m in service.call(distribution_list=group)
+               if not isinstance(m, Exception)]
+    return members, service.complete
 
 
 def get_message_by_id(message_id: str, require_message: bool = False):
