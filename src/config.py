@@ -71,6 +71,8 @@ class Config:
     insecure_tls: bool
     timeout: int
     max_list_limit: int
+    attachment_dir: Path | None  # None = save_attachment is not registered
+    max_attachment_mb: int
 
 
 @lru_cache(maxsize=1)
@@ -84,6 +86,9 @@ def load_config() -> Config:
     auth_type = _get_str("EWS_AUTH_TYPE").lower() or None
     access_type = _get_str("EWS_ACCESS_TYPE").lower() or "delegate"
     mode = _get_str("EWS_MODE").lower() or "full"
+    attachment_dir_raw = _get_str("EWS_ATTACHMENT_DIR")
+    attachment_dir = (Path(os.path.expandvars(attachment_dir_raw)).expanduser()
+                      if attachment_dir_raw else None)
 
     problems = []
     if not email or "@" not in email:
@@ -100,6 +105,8 @@ def load_config() -> Config:
         problems.append(f"EWS_ACCESS_TYPE must be one of {', '.join(VALID_ACCESS_TYPES)}")
     if mode not in VALID_MODES:
         problems.append(f"EWS_MODE must be one of {', '.join(VALID_MODES)}")
+    if attachment_dir is not None and not attachment_dir.is_absolute():
+        problems.append("EWS_ATTACHMENT_DIR must be an absolute path (~ is allowed)")
     if problems:
         raise ConfigError(
             "Invalid configuration:\n  - " + "\n  - ".join(problems)
@@ -118,4 +125,6 @@ def load_config() -> Config:
         insecure_tls=_get_bool("EWS_INSECURE_TLS"),
         timeout=_get_int("EWS_TIMEOUT", default=30, min_value=1, max_value=600),
         max_list_limit=_get_int("EWS_MAX_LIST_LIMIT", default=100, min_value=1, max_value=1000),
+        attachment_dir=attachment_dir,
+        max_attachment_mb=_get_int("EWS_MAX_ATTACHMENT_MB", default=25, min_value=1, max_value=150),
     )

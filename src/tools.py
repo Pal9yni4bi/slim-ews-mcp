@@ -21,10 +21,13 @@ import functools
 import html as html_escape
 import inspect
 import logging
+import os
 import re
+import unicodedata
 from itertools import islice
+from pathlib import Path
 
-from exchangelib import HTMLBody
+from exchangelib import FileAttachment, HTMLBody
 from exchangelib.errors import EWSError
 
 from config import load_config
@@ -378,8 +381,8 @@ def get_message(message_id: str, include_quoted: bool = False) -> dict:
 
     HTML bodies are converted to Markdown to save tokens. Quoted thread
     history is trimmed by default - pass include_quoted=true to keep it.
-    Attachments are listed with names and sizes only; contents are never
-    downloaded.
+    Attachments are listed with names and sizes only; their contents are
+    not returned. If save_attachment is available, use it to save one to disk.
 
     Args:
         message_id: Message id from list_messages.
@@ -419,6 +422,100 @@ def get_message(message_id: str, include_quoted: bool = False) -> dict:
         "body_markdown": markdown,
         "attachments": attachments,
     }
+
+
+_UNSAFE_FILENAME = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+_FILENAME_MAX = 150
+
+
+def _safe_filename(name: str | None) -> str:
+    """Reduce an attachment name to a plain file name that cannot leave the
+    target folder: no directories, no control or reserved characters."""
+    name = unicodedata.normalize("NFC", name or "")
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = _UNSAFE_FILENAME.sub("_", name).strip(" .")
+    if not name:
+        name = "attachment"
+    if len(name) > _FILENAME_MAX:
+        stem, dot, ext = name.rpartition(".")
+        if dot and 0 < len(ext) <= 10:
+            name = stem[:_FILENAME_MAX - len(ext) - 1] + "." + ext
+        else:
+            name = name[:_FILENAME_MAX]
+    return name
+
+
+def _write_new_file(directory: Path, filename: str, content: bytes) -> Path:
+    """Write content to a file that did not exist before. An existing file is
+    never overwritten: "name (1).ext", "name (2).ext", ... are tried instead."""
+    stem, dot, ext = filename.rpartition(".")
+    if not dot or not stem:
+        stem, ext = filename, ""
+    for n in range(1000):
+        candidate = filename if n == 0 else (
+            f"{stem} ({n}).{ext}" if ext else f"{stem} ({n})")
+        path = directory / candidate
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+        return path
+    raise ToolError(f"Too many files named like {filename!r} in the attachment folder.")
+
+
+@_tool_guard
+def save_attachment(message_id: str, attachment_name: str) -> dict:
+    """Save one file attachment of an email to the local attachment folder.
+
+    Returns the path of the saved file - read it with your own file tools.
+    The file contents are not returned by this tool. Existing files are never
+    overwritten; a numbered name is used instead. Attached emails (item
+    attachments) cannot be saved.
+
+    Args:
+        message_id: Message id from list_messages.
+        attachment_name: Exact attachment name as listed by get_message. If
+            several attachments share the name, the first one is saved.
+    """
+    cfg = load_config()
+    if cfg.attachment_dir is None:
+        raise ToolError("Saving attachments is disabled (EWS_ATTACHMENT_DIR is not set).")
+
+    item = get_message_by_id(message_id)
+    matches = [a for a in item.attachments or [] if a.name == attachment_name]
+    if not matches:
+        names = [a.name for a in item.attachments or []]
+        raise ToolError(f"No attachment named {attachment_name!r}. Attachments: {names}")
+    att = matches[0]
+    if not isinstance(att, FileAttachment):
+        raise ToolError("This attachment is an attached item (e.g. an email), "
+                        "not a file - it cannot be saved.")
+
+    limit = cfg.max_attachment_mb * 1024 * 1024
+    if att.size and att.size > limit:
+        raise ToolError(f"Attachment is {att.size / 1048576:.1f} MB; the limit is "
+                        f"{cfg.max_attachment_mb} MB (EWS_MAX_ATTACHMENT_MB).")
+    content = att.content or b""  # fetched from the server only here
+    if len(content) > limit:
+        raise ToolError(f"Attachment exceeds the {cfg.max_attachment_mb} MB limit "
+                        "(EWS_MAX_ATTACHMENT_MB).")
+
+    cfg.attachment_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = _write_new_file(cfg.attachment_dir, _safe_filename(att.name), content)
+
+    logger.info("save_attachment id=%s bytes=%d", message_id[-16:], len(content))
+    result = {
+        "status": "saved",
+        "path": str(path),
+        "size": len(content),
+        "content_type": getattr(att, "content_type", None),
+    }
+    if len(matches) > 1:
+        result["note"] = (f"{len(matches)} attachments share this name; "
+                          "the first one was saved.")
+    return result
 
 
 @_tool_guard
@@ -780,6 +877,9 @@ def expand_group(group: str, recursive: bool = True, details: bool = False,
 
 
 READ_TOOLS = (list_messages, get_message, list_folders, find_recipients, expand_group)
+# Opt-in: registered in every mode, but only when EWS_ATTACHMENT_DIR is set.
+# It writes to the local disk, never to the mailbox.
+ATTACHMENT_TOOLS = (save_attachment,)
 WRITE_TOOLS = (mark_read, move_message, delete_message)
 SEND_TOOLS = (reply_email, forward_email)
 ALL_TOOLS = READ_TOOLS + WRITE_TOOLS + SEND_TOOLS
@@ -795,10 +895,14 @@ def tools_for_mode(mode: str) -> tuple:
 
 def register(mcp) -> None:
     """Register the tools allowed by the configured mode."""
-    mode = load_config().mode
-    for tool in tools_for_mode(mode):
+    cfg = load_config()
+    mode = cfg.mode
+    tools = tools_for_mode(mode)
+    if cfg.attachment_dir is not None:
+        tools += ATTACHMENT_TOOLS
+    for tool in tools:
         description = inspect.cleandoc(tool.__doc__ or "")
         if mode == "draft" and tool in SEND_TOOLS:
             description = f"{description}\n\n{DRAFT_MODE_NOTE}"
         mcp.tool(description=description)(tool)
-    logger.info("mode=%s tools=%d", mode, len(tools_for_mode(mode)))
+    logger.info("mode=%s tools=%d", mode, len(tools))
