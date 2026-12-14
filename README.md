@@ -34,8 +34,9 @@ completeness.
   `mark_read`.
 - **Token-lean responses.** Listings return metadata + a ~200-char snippet,
   never bodies; bodies are converted HTML→Markdown with quoted history
-  trimmed by default; attachments are listed by name/size and never
-  downloaded.
+  trimmed by default; attachments are listed by name/size and their contents
+  are never returned to the model. Saving an attachment to a local folder is
+  opt-in (`EWS_ATTACHMENT_DIR`, see [Attachments](#attachments)).
 - **No secrets in code or logs.** Credentials come only from environment
   variables / `.env`. Logs (stderr) contain operation metadata only — never
   bodies, subjects, passwords or auth headers.
@@ -56,10 +57,31 @@ completeness.
 | `list_folders()` | Mail folder tree with ids and unread/total counts |
 | `find_recipients(query, limit)` | Search the Global Address List for people and distribution groups; title, department, company and office where known |
 | `expand_group(group, recursive, details, limit)` | Members of a distribution group, nested groups expanded by default; `details=true` adds title/department per person |
+| `save_attachment(message_id, attachment_name)` | *Opt-in.* Save one file attachment to `EWS_ATTACHMENT_DIR` and return its path |
 
 Folders are addressed by language-independent alias (`inbox`, `sent`,
 `drafts`, `trash`, `junk`, `outbox`), by display-name path
 (`Inbox/Projects/2026`), or by folder id from `list_folders`.
+
+### Attachments
+
+`save_attachment` is registered only when `EWS_ATTACHMENT_DIR` is set, in
+every mode (it writes to your local disk, never to the mailbox). It saves one
+file attachment and returns the path; the contents do not pass through the
+tool result, so the model reads the file with its own file tools (e.g. a PDF
+reader). Safeguards:
+
+- the file name is reduced to a plain name (no directories, no control or
+  reserved characters), so nothing is written outside the folder;
+- existing files are never overwritten — `name (1).pdf` etc. is used instead;
+  new files are created with mode `0600`, the folder with `0700`;
+- attachments above `EWS_MAX_ATTACHMENT_MB` (default 25) are refused before
+  their contents are downloaded;
+- attached emails (item attachments) are not saved;
+- logs record only the message id suffix and byte count.
+
+Saved attachments can contain anything an email can. Treat the folder like
+your Downloads folder and clean it up as needed.
 
 ### Address book
 
@@ -120,6 +142,8 @@ environment variables take precedence over the file.
 | `EWS_INSECURE_TLS` | no | **Dangerous.** `true` disables TLS verification — see below |
 | `EWS_TIMEOUT` | no | HTTP timeout in seconds (default 30) |
 | `EWS_MAX_LIST_LIMIT` | no | Hard cap for `list_messages` limit (default 100) |
+| `EWS_ATTACHMENT_DIR` | no | Absolute folder (`~` allowed) for `save_attachment`; empty = tool not registered |
+| `EWS_MAX_ATTACHMENT_MB` | no | Largest attachment `save_attachment` will save, MB (default 25, max 150) |
 
 \* not required when `EWS_AUTODISCOVER=true`.
 
@@ -133,9 +157,9 @@ mail on the wire.
 
 | Mode | Tools registered | Reply / forward with `confirm=true` |
 |---|---|---|
-| `full` (default) | all 10 | sends the message |
-| `draft` | all 10 | saves to Drafts; **nothing is ever sent** |
-| `read` | `list_messages`, `get_message`, `list_folders`, `find_recipients`, `expand_group` | tool not registered |
+| `full` (default) | all 10 (+ `save_attachment` if enabled) | sends the message |
+| `draft` | all 10 (+ `save_attachment` if enabled) | saves to Drafts; **nothing is ever sent** |
+| `read` | `list_messages`, `get_message`, `list_folders`, `find_recipients`, `expand_group` (+ `save_attachment` if enabled) | tool not registered |
 
 In `draft` mode the send call is replaced by `save()` into the Drafts folder,
 and the tool descriptions tell the model to report a saved draft rather than a
